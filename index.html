@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-Zk3pQ9x2LbT7'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,">
+<title>Locked</title>
+<style id="gate-style">
+html, body { height:100%; }
+body { margin:0; font:16px/1.5 "Segoe UI", Roboto, Arial, sans-serif; color:#16202c; background:#f5f7fa; display:flex; align-items:center; justify-content:center; }
+form { width:360px; max-width:calc(100% - 40px); box-sizing:border-box; background:#fff; border:1px solid #dfe5ec; border-radius:12px; padding:26px 24px 20px; }
+h1 { margin:0 0 4px; font-size:20px; }
+p { margin:0 0 16px; color:#5d6b7c; font-size:14px; }
+label { display:block; font-size:13px; font-weight:600; margin:0 0 6px; }
+input[type=password] { width:100%; box-sizing:border-box; padding:11px 12px; border:1px solid #c9d2dd; border-radius:8px; font:inherit; }
+input[type=password]:focus { outline:2px solid #2563eb; outline-offset:1px; border-color:#2563eb; }
+.rem { display:flex; align-items:center; gap:8px; font-weight:400; margin:12px 0 16px; color:#5d6b7c; }
+button { width:100%; padding:11px 12px; border:0; border-radius:8px; background:#16202c; color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+button:disabled { opacity:.55; cursor:default; }
+#msg { min-height:21px; margin:12px 0 0; font-size:13.5px; }
+#msg.bad { color:#b3261e; }
+#bar { height:4px; border-radius:2px; background:#e8eef6; margin:10px 0 0; overflow:hidden; visibility:hidden; }
+#bar i { display:block; height:100%; width:0; background:#16202c; transition:width .15s; }
+form.auto h1, form.auto #say, form.auto label, form.auto input, form.auto button { display:none; }
+</style>
+</head>
+<body>
+<form id="f" autocomplete="on">
+  <h1>Locked</h1>
+  <p id="say">Enter the password to open this page.</p>
+  <input type="text" name="username" autocomplete="username" value="reader" hidden>
+  <label for="pw">Password</label>
+  <input type="password" id="pw" name="password" autocomplete="current-password" required>
+  <label class="rem"><input type="checkbox" id="rem"> Remember on this device</label>
+  <button id="go" type="submit">Open</button>
+  <p id="msg" role="status" aria-live="polite"></p>
+  <div id="bar"><i></i></div>
+</form>
+<script nonce="Zk3pQ9x2LbT7">
+(function () {
+  'use strict';
+  // Nothing readable is on this server. m.json says how the key is made from the password; the file it names is the
+  // page, encrypted (AES-256-GCM, key = PBKDF2-SHA256 of the password). The password and the key never leave the browser.
+  var $ = function (id) { return document.getElementById(id); };
+  var AAD = new TextEncoder().encode('PEB1');
+  var SLOT = location.pathname;                    // one remembered key per page of this site
+  var M = null, bookP = null, loading = false;
+  // The page's policy runs only scripts that carry this mark. It is no secret: it is there so that text which ever
+  // slipped into the page unescaped (an onerror=, a javascript: link) cannot run.
+  var MARK = document.currentScript.nonce || document.currentScript.getAttribute('nonce');
+
+  function b64(s) { var b = atob(s), u = new Uint8Array(b.length), i; for (i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+  function say(t, bad) { var m = $('msg'); if (m) { m.textContent = t; m.className = bad ? 'bad' : ''; } }
+  function busy(on) { $('go').disabled = on; $('pw').disabled = on; }
+  function progress(f) {
+    var b = $('bar');
+    if (!b || !loading) return;
+    b.style.visibility = 'visible';
+    b.firstChild.style.width = Math.round(Math.min(1, f) * 100) + '%';
+  }
+
+  // ---- "Remember on this device": the browser keeps a key that can open the page but cannot be read out
+  function dbOpen() {
+    return new Promise(function (res, rej) {
+      var r = indexedDB.open('locked-page', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('k'); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error); };
+    });
+  }
+  function dbDo(mode, fn) {
+    return dbOpen().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction('k', mode), rq = fn(tx.objectStore('k'));
+        tx.oncomplete = function () { db.close(); res(rq.result); };
+        tx.onabort = tx.onerror = function () { db.close(); rej(tx.error); };
+      });
+    });
+  }
+  function remember(key) { return dbDo('readwrite', function (s) { return s.put({ salt: M.salt, key: key }, SLOT); }); }
+  function recall() { return dbDo('readonly', function (s) { return s.get(SLOT); }).then(function (v) { return v && v.salt === M.salt ? v.key : null; }); }
+  function forget() { return dbDo('readwrite', function (s) { return s.delete(SLOT); }); }
+  function lock() { var again = function () { location.reload(); }; forget().then(again, again); }
+
+  // ---- the key and the file
+  async function derive(pw) {
+    var base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64(M.salt), iterations: M.iter, hash: 'SHA-256' }, base,
+      { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  }
+  function opens(key, blob) {                      // 12 bytes of nonce, then the ciphertext with its tag
+    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: blob.subarray(0, 12), additionalData: AAD }, key, blob.subarray(12));
+  }
+  async function download() {
+    var r = await fetch(M.file, { cache: 'force-cache' });      // the name changes with the content, so a kept copy is right
+    if (!r.ok) throw new Error('http ' + r.status);
+    if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer());
+    var rd = r.body.getReader(), parts = [], n = 0, x;
+    for (;;) {
+      x = await rd.read();
+      if (x.done) break;
+      parts.push(x.value); n += x.value.length; progress(n / M.bytes);
+    }
+    var out = new Uint8Array(n), o = 0;
+    parts.forEach(function (p) { out.set(p, o); o += p.length; });
+    return out;
+  }
+  async function gunzip(buf) {
+    return new Uint8Array(await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  }
+
+  // ---- put the decrypted page in place of this one (the address, with its #..., stays)
+  function mount(html) {
+    var doc = new DOMParser().parseFromString(html, 'text/html'), each = Array.prototype.forEach;
+    var scripts = Array.prototype.slice.call(doc.body.querySelectorAll('script'));
+    scripts.forEach(function (s) { s.parentNode.removeChild(s); });
+    document.title = doc.title;
+    each.call(document.querySelectorAll('head style'), function (s) { s.parentNode.removeChild(s); });
+    each.call(doc.querySelectorAll('head style'), function (s) { document.head.appendChild(document.importNode(s, true)); });
+    while (document.body.firstChild) document.body.removeChild(document.body.firstChild);
+    Array.prototype.slice.call(doc.body.childNodes).forEach(function (nd) { document.body.appendChild(document.importNode(nd, true)); });
+    scripts.forEach(function (s) {                 // a parsed script never runs; a new one with the same text does
+      var x = document.createElement('script');
+      if (s.type) x.type = s.type;
+      if (s.id) x.id = s.id;
+      x.setAttribute('nonce', MARK);
+      x.textContent = s.textContent;
+      document.body.appendChild(x);
+    });
+    window.scrollTo(0, 0);
+  }
+  async function openBook(key) {
+    loading = true;
+    say('Loading\u2026');
+    var enc = await (bookP || (bookP = download()));
+    say('Opening\u2026');
+    var plain = await gunzip(await opens(key, enc));
+    // "PEB1", the length of the page (4 bytes), the page, the data
+    if (String.fromCharCode(plain[0], plain[1], plain[2], plain[3]) !== 'PEB1') throw new Error('format');
+    var n = new DataView(plain.buffer, plain.byteOffset, plain.byteLength).getUint32(4), dec = new TextDecoder();
+    var app = dec.decode(plain.subarray(8, 8 + n));
+    window.__BOOK_DATA__ = JSON.parse(dec.decode(plain.subarray(8 + n)));
+    window.__BOOK_ONLINE__ = { lock: lock };
+    bookP = null;
+    mount(app);
+  }
+
+  function dead(t) { $('f').className = 'auto'; say(t, true); }
+  async function start() {
+    if (!(window.crypto && crypto.subtle && window.DecompressionStream && window.fetch && window.TextDecoder && window.DOMParser)) {
+      dead('This browser is too old to open the page. Update it, or use a current Chrome, Safari, Edge or Firefox.');
+      return;
+    }
+    try {
+      var r = await fetch('m.json', { cache: 'no-store' });
+      if (!r.ok) throw new Error('http ' + r.status);
+      M = await r.json();
+      if (M.v !== 1) throw new Error('version');
+    } catch (e) { dead('The page could not be reached. Check the connection and reload.'); return; }
+    bookP = download();                            // it is encrypted either way: fetch it while the password is typed
+    bookP.catch(function () { bookP = null; });
+    var key = null;
+    try { key = await recall(); if (key) await opens(key, b64(M.check)); } catch (e) { key = null; }
+    if (key) {
+      $('f').className = 'auto';
+      try { await openBook(key); return; } catch (e) { loading = false; $('f').className = ''; say(''); }
+    }
+    $('pw').focus();
+  }
+
+  $('f').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    if (!M) return;
+    var pw = $('pw').value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '').normalize('NFC'), key;
+    if (!pw) return;
+    busy(true); say('Checking\u2026');
+    try { key = await derive(pw); await opens(key, b64(M.check)); }
+    catch (e) { busy(false); say('That password does not open it.', true); $('pw').select(); return; }
+    if ($('rem').checked) { try { await remember(key); } catch (e) {} }
+    try { await openBook(key); }
+    catch (e) { loading = false; busy(false); bookP = null; say('The page could not be loaded. Check the connection and try again.', true); }
+  });
+  start();
+})();
+</script>
+</body>
+</html>
